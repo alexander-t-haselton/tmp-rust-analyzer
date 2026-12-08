@@ -3,7 +3,7 @@ use ide_db::defs::Definition;
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
     algo::non_trivia_sibling,
-    ast::{self, HasArgList, syntax_factory::SyntaxFactory},
+    ast::{self, HasArgList, HasGenericArgs, syntax_factory::SyntaxFactory},
 };
 
 // Assist: flip_comma
@@ -78,10 +78,11 @@ fn flip_comma_inner(
 
     let parent = comma.parent().unwrap();
 
-    // Disallow flipping usage of anything other than a parameter or tuple field list.
+    // Disallow flipping usage of non-type level lists.
     if flip_usage
         && !ast::ParamList::can_cast(parent.kind())
         && !ast::TupleFieldList::can_cast(parent.kind())
+        && !ast::GenericParamList::can_cast(parent.kind())
     {
         return None;
     }
@@ -150,16 +151,18 @@ fn flip_comma_inner(
                                 current = parent;
                             }
 
-                            let mut args = args.unwrap();
+                            if let Some(mut args) = args {
+                                let prev = args.next();
+                                let next = args.next();
 
-                            let prev = args.next().unwrap();
-                            let next = args.next().unwrap();
+                                let prev = prev.as_ref().map(|prev| prev.syntax());
+                                let next = next.as_ref().map(|next| next.syntax());
 
-                            let prev = prev.syntax();
-                            let next = next.syntax();
-
-                            editor.replace(prev.clone(), next.clone());
-                            editor.replace(next.clone(), prev.clone());
+                                if let Some((prev, next)) = prev.zip(next) {
+                                    editor.replace(prev.clone(), next.clone());
+                                    editor.replace(next.clone(), prev.clone());
+                                }
+                            }
                         }
 
                         builder.add_file_edits(file_id.file_id(ctx.db()), editor);
@@ -206,16 +209,85 @@ fn flip_comma_inner(
                                 current = parent;
                             }
 
-                            let mut args = args.unwrap();
+                            if let Some(mut args) = args {
+                                let prev = args.next();
+                                let next = args.next();
 
-                            let prev = args.next().unwrap();
-                            let next = args.next().unwrap();
+                                let prev = prev.as_ref().map(|prev| prev.syntax());
+                                let next = next.as_ref().map(|next| next.syntax());
 
-                            let prev = prev.syntax();
-                            let next = next.syntax();
+                                if let Some((prev, next)) = prev.zip(next) {
+                                    editor.replace(prev.clone(), next.clone());
+                                    editor.replace(next.clone(), prev.clone());
+                                }
+                            }
+                        }
 
-                            editor.replace(prev.clone(), next.clone());
-                            editor.replace(next.clone(), prev.clone());
+                        builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                    }
+                }
+
+                if let Some(param_list) = ast::GenericParamList::cast(parent.clone()) {
+                    let prev_param =
+                        ast::GenericParam::cast(prev.as_node().unwrap().clone()).unwrap();
+                    let prev_index =
+                        param_list.generic_params().position(|param| param == prev_param).unwrap();
+
+                    let definition = {
+                        let parent = param_list.syntax().parent().unwrap();
+
+                        if let Some(it) = ast::Enum::cast(parent.clone()) {
+                            Definition::Adt(ctx.sema.to_def(&it).unwrap().into())
+                        } else if let Some(it) = ast::Fn::cast(parent.clone()) {
+                            Definition::Function(ctx.sema.to_def(&it).unwrap())
+                        } else if let Some(it) = ast::Struct::cast(parent.clone()) {
+                            Definition::Adt(ctx.sema.to_def(&it).unwrap().into())
+                        } else if let Some(it) = ast::Trait::cast(parent.clone()) {
+                            Definition::Trait(ctx.sema.to_def(&it).unwrap())
+                        } else if let Some(it) = ast::TypeAlias::cast(parent.clone()) {
+                            Definition::TypeAlias(ctx.sema.to_def(&it).unwrap())
+                        } else {
+                            unreachable!()
+                        }
+                    };
+
+                    for (file_id, references) in definition.usages(&ctx.sema).all() {
+                        let Some(first_reference) = references.first() else {
+                            continue;
+                        };
+
+                        let editor =
+                            builder.make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                        for reference in references {
+                            let mut current = reference.name.syntax().as_node().unwrap().clone();
+
+                            let mut args = None;
+
+                            while let Some(parent) = current.parent() {
+                                if let Some(generic_arg_list) =
+                                    ast::PathSegment::cast(current.clone())
+                                        .and_then(|segment| segment.generic_arg_list())
+                                {
+                                    args.replace(generic_arg_list.generic_args().skip(prev_index));
+                                    break;
+                                }
+
+                                current = parent;
+                            }
+
+                            if let Some(mut args) = args {
+                                let prev = args.next();
+                                let next = args.next();
+
+                                let prev = prev.as_ref().map(|prev| prev.syntax());
+                                let next = next.as_ref().map(|next| next.syntax());
+
+                                if let Some((prev, next)) = prev.zip(next) {
+                                    editor.replace(prev.clone(), next.clone());
+                                    editor.replace(next.clone(), prev.clone());
+                                }
+                            }
                         }
 
                         builder.add_file_edits(file_id.file_id(ctx.db()), editor);
@@ -307,6 +379,9 @@ fn foo(a: i32,$0 b: i32) {}
 fn bar() {
     foo(1, 2);
     foo(3, 4);
+    foo(1);
+    foo();
+    foo;
 }
 "#,
             r#"
@@ -315,6 +390,9 @@ fn foo(b: i32, a: i32) {}
 fn bar() {
     foo(2, 1);
     foo(4, 3);
+    foo(1);
+    foo();
+    foo;
 }
 "#,
         );
@@ -483,6 +561,9 @@ struct A(i32,$0 i32);
 fn main() {
     A(1, 2);
     A(3, 4);
+    A(1);
+    A();
+    A;
 }
 "#,
             r#"
@@ -491,6 +572,9 @@ struct A(i32, i32);
 fn main() {
     A(2, 1);
     A(4, 3);
+    A(1);
+    A();
+    A;
 }
 "#,
         );
@@ -595,6 +679,283 @@ fn main() {
     A::C(2, 1);
     A::C(4, 3);
 }
+"#,
+        );
+    }
+
+    #[test]
+    fn flip_comma_and_usage_works_for_generic_param_list() {
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn foo<X,$0 Y>(x: X, y: Y) -> (X, Y) {
+    (x, y)
+}
+
+fn bar() {
+    foo::<A, B>(A, B);
+    foo::<C, D>(C, D);
+    foo::<A, _>(A, B);
+    foo::<_, B>(A, B);
+    foo::<A>(A, B);
+    foo::<>(A, B);
+    foo(A, B);
+}
+"#,
+            r#"
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn foo<Y, X>(x: X, y: Y) -> (X, Y) {
+    (x, y)
+}
+
+fn bar() {
+    foo::<B, A>(A, B);
+    foo::<D, C>(C, D);
+    foo::<_, A>(A, B);
+    foo::<B, _>(A, B);
+    foo::<A>(A, B);
+    foo::<>(A, B);
+    foo(A, B);
+}
+"#,
+        );
+
+        check_assist_not_applicable(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+
+fn foo<X, Y>(x: X, y: Y) -> (X, Y) {
+    (x, y)
+}
+
+fn bar() {
+    foo::<A,$0 B>(A, B);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct Pair<L,$0 R> {
+    l: L,
+    r: R,
+}
+
+struct Test<A, B, C, D> {
+    x: Pair<A, B>,
+    y: Pair<C, D>,
+    z: Pair<A>,
+    w: Pair<>,
+    v: Pair,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn main() {
+    let _: Pair<A, B> = Pair { l: A, r: B };
+    let _: Pair<C, D> = Pair { l: C, r: D };
+    let _: Pair<A, _> = Pair { l: A, r: B };
+    let _: Pair<_, B> = Pair { l: A, r: B };
+    let _: Pair<A> = Pair { l: A, r: B };
+    let _: Pair<> = Pair { l: A, r: B };
+    let _: Pair = Pair { l: A, r: B };
+}
+"#,
+            r#"
+struct Pair<R, L> {
+    l: L,
+    r: R,
+}
+
+struct Test<A, B, C, D> {
+    x: Pair<B, A>,
+    y: Pair<D, C>,
+    z: Pair<A>,
+    w: Pair<>,
+    v: Pair,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn main() {
+    let _: Pair<B, A> = Pair { l: A, r: B };
+    let _: Pair<D, C> = Pair { l: C, r: D };
+    let _: Pair<_, A> = Pair { l: A, r: B };
+    let _: Pair<B, _> = Pair { l: A, r: B };
+    let _: Pair<A> = Pair { l: A, r: B };
+    let _: Pair<> = Pair { l: A, r: B };
+    let _: Pair = Pair { l: A, r: B };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+enum Either<L,$0 R> {
+    L(L),
+    R(R),
+}
+
+struct Test<A, B, C, D> {
+    x: Either<A, B>,
+    y: Either<C, D>,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn main() {
+    let _: Either<A, B> = Pair::L(A);
+    let _: Either<A, B> = Pair::R(B);
+    let _: Either<C, D> = Pair::L(C);
+    let _: Either<C, D> = Pair::R(D);
+    let _: Either<A, _> = Pair::L(A);
+    let _: Either<_, B> = Pair::R(B);
+    let _: Either<A> = Pair::L(A);
+    let _: Either<> = Pair::L(A);
+    let _: Either = Pair::L(A);
+}
+"#,
+            r#"
+enum Either<R, L> {
+    L(L),
+    R(R),
+}
+
+struct Test<A, B, C, D> {
+    x: Either<B, A>,
+    y: Either<D, C>,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+fn main() {
+    let _: Either<B, A> = Pair::L(A);
+    let _: Either<B, A> = Pair::R(B);
+    let _: Either<D, C> = Pair::L(C);
+    let _: Either<D, C> = Pair::R(D);
+    let _: Either<_, A> = Pair::L(A);
+    let _: Either<B, _> = Pair::R(B);
+    let _: Either<A> = Pair::L(A);
+    let _: Either<> = Pair::L(A);
+    let _: Either = Pair::L(A);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+trait Trait<X,$0 Y> {
+    type Out<Z, W>;
+
+    fn foo<Z, W>(x: X, y: Y) -> Self::Out<Z, W>;
+}
+
+struct Test<T, U>
+where
+    T: Trait<A, B, Z = C, W = D>,
+    U: Trait<C, D, Z = A, W = B>,
+{
+    t: T,
+    u: U,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+"#,
+            r#"
+trait Trait<Y, X> {
+    type Out<Z, W>;
+
+    fn foo<Z, W>(x: X, y: Y) -> Self::Out<Z, W>;
+}
+
+struct Test<T, U>
+where
+    T: Trait<B, A, Z = C, W = D>,
+    U: Trait<D, C, Z = A, W = B>,
+{
+    t: T,
+    u: U,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+trait Trait<X, Y> {
+    type Out<Z,$0 W>;
+
+    fn foo<Z, W>(x: X, y: Y) -> Self::Out<Z, W>;
+}
+
+struct Test<T, U>
+where
+    T: Trait<A, B, Z = C, W = D>,
+    U: Trait<C, D, Z = A, W = B>,
+{
+    t: T,
+    u: U,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+"#,
+            r#"
+trait Trait<X, Y> {
+    type Out<W, Z>;
+
+    fn foo<Z, W>(x: X, y: Y) -> Self::Out<W, Z>;
+}
+
+struct Test<T, U>
+where
+    T: Trait<A, B, Z = C, W = D>,
+    U: Trait<C, D, Z = A, W = B>,
+{
+    t: T,
+    u: U,
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
 "#,
         );
     }
