@@ -1,7 +1,9 @@
+use ide_db::defs::Definition;
+use stdx::never;
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
     algo::non_trivia_sibling,
-    ast::{self, syntax_factory::SyntaxFactory},
+    ast::{self, HasArgList, syntax_factory::SyntaxFactory},
 };
 
 use crate::{AssistContext, AssistId, Assists};
@@ -22,6 +24,39 @@ use crate::{AssistContext, AssistId, Assists};
 // }
 // ```
 pub(crate) fn flip_comma(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Option<()> {
+    flip_comma_inner(acc, ctx, false)
+}
+
+// Assist: flip_comma_and_usage
+//
+// Flips two comma-separated parameters and their usage.
+//
+// ```
+// fn foo(a: i32,$0 b: i32) {}
+//
+// fn bar() {
+//     foo(1, 2);
+//     foo(3, 4);
+// }
+// ```
+// ->
+// ```
+// fn foo(b: i32, a: i32) {}
+//
+// fn bar() {
+//     foo(2, 1);
+//     foo(4, 3);
+// }
+// ```
+pub(crate) fn flip_comma_and_usage(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Option<()> {
+    flip_comma_inner(acc, ctx, true)
+}
+
+fn flip_comma_inner(
+    acc: &mut Assists,
+    ctx: &AssistContext<'_, '_>,
+    flip_usage: bool,
+) -> Option<()> {
     let comma = ctx.find_token_syntax_at_offset(T![,])?;
     let prev = non_trivia_sibling(comma.clone().into(), Direction::Prev)?;
     let next = non_trivia_sibling(comma.clone().into(), Direction::Next)?;
@@ -38,12 +73,78 @@ pub(crate) fn flip_comma(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Opti
         return None;
     }
 
+    let prev_index = {
+        let mut index = 0;
+        let mut curr = prev.clone();
+
+        while let Some(prev) = non_trivia_sibling(curr, Direction::Prev) {
+            if let Some(token) = prev.as_token()
+                && token.kind() == T![,]
+            {
+                index += 1;
+            }
+
+            curr = prev;
+        }
+
+        index
+    };
+
+    let parent = comma.parent().unwrap();
+
+    // Disallow if trying to flip self in method.
+    if let Some(node) = parent.parent()
+        && let Some(ast::Item::Fn(it)) = ast::Item::cast(node)
+        && prev_index == 0
+    {
+        let def = ctx.sema.to_def(&it).unwrap();
+
+        if def.self_param(ctx.db()).is_some() {
+            return None;
+        }
+    }
+
+    // Disallow if trying to flip usage of unsupported items.
+    if flip_usage {
+        match ast::Item::cast(parent.parent()?)? {
+            ast::Item::Fn(_) => (),
+
+            // TODO: Implement flipping usage for tuple based enum variants.
+            ast::Item::Enum(_) => return None,
+
+            // TODO: Implement flipping usage for tuple based structs.
+            ast::Item::Struct(_) => return None,
+
+            // NOTE: Not applicable.
+            ast::Item::AsmExpr(_)
+            | ast::Item::Const(_)
+            | ast::Item::ExternBlock(_)
+            | ast::Item::ExternCrate(_)
+            | ast::Item::Impl(_)
+            | ast::Item::MacroCall(_)
+            | ast::Item::MacroDef(_)
+            | ast::Item::MacroRules(_)
+            | ast::Item::Module(_)
+            | ast::Item::Static(_)
+            | ast::Item::Trait(_)
+            | ast::Item::TypeAlias(_)
+            | ast::Item::Union(_)
+            | ast::Item::Use(_) => return None,
+        }
+    }
+
+    let (assist_id, assist_label) = if flip_usage {
+        (AssistId::refactor_rewrite("flip_comma_and_usage"), "Flip comma and usage")
+    } else {
+        (AssistId::refactor_rewrite("flip_comma"), "Flip comma")
+    };
+
     let target = comma.text_range();
-    acc.add(AssistId::refactor_rewrite("flip_comma"), "Flip comma", target, |builder| {
-        let parent = comma.parent().unwrap();
+
+    acc.add(assist_id, assist_label, target, |builder| {
         let editor = builder.make_editor(&parent);
 
-        if let Some(parent) = ast::TokenTree::cast(parent) {
+        if let Some(parent) = ast::TokenTree::cast(parent.clone()) {
             // An attribute. It often contains a path followed by a
             // token tree (e.g. `align(2)`), so we have to be smarter.
             let new_tree = flip_tree(parent.clone(), comma, editor.make());
@@ -51,6 +152,73 @@ pub(crate) fn flip_comma(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Opti
         } else {
             editor.replace(prev.clone(), next.clone());
             editor.replace(next.clone(), prev.clone());
+
+            if flip_usage {
+                match ast::Item::cast(parent.parent().unwrap()).unwrap() {
+                    ast::Item::Fn(it) => {
+                        let def = Definition::Function(ctx.sema.to_def(&it).unwrap());
+
+                        for (file_id, references) in def.usages(&ctx.sema).all() {
+                            let Some(first_reference) = references.first() else {
+                                continue;
+                            };
+
+                            let editor = builder
+                                .make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                            for reference in references {
+                                let callable_expr = reference
+                                    .name
+                                    .syntax()
+                                    .ancestors()
+                                    .find_map(ast::CallableExpr::cast)
+                                    .unwrap();
+
+                                // NOTE: Skip by one less argument if it's a method call.
+                                let skip = if let ast::CallableExpr::MethodCall(_) = callable_expr {
+                                    prev_index - 1
+                                } else {
+                                    prev_index
+                                };
+
+                                let mut args = callable_expr.arg_list().unwrap().args().skip(skip);
+
+                                let prev = args.next().unwrap();
+                                let next = args.next().unwrap();
+
+                                let prev = prev.syntax().clone();
+                                let next = next.syntax().clone();
+
+                                editor.replace(prev.clone(), next.clone());
+                                editor.replace(next.clone(), prev.clone());
+                            }
+
+                            builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                        }
+                    }
+
+                    // TODO: Implement flipping usage for tuple based enum variants.
+                    ast::Item::Enum(_) => never!(),
+
+                    // TODO: Implement flipping usage for tuple based structs.
+                    ast::Item::Struct(_) => never!(),
+
+                    ast::Item::AsmExpr(_)
+                    | ast::Item::Const(_)
+                    | ast::Item::ExternBlock(_)
+                    | ast::Item::ExternCrate(_)
+                    | ast::Item::Impl(_)
+                    | ast::Item::MacroCall(_)
+                    | ast::Item::MacroDef(_)
+                    | ast::Item::MacroRules(_)
+                    | ast::Item::Module(_)
+                    | ast::Item::Static(_)
+                    | ast::Item::Trait(_)
+                    | ast::Item::TypeAlias(_)
+                    | ast::Item::Union(_)
+                    | ast::Item::Use(_) => never!(),
+                }
+            }
         }
 
         builder.add_file_edits(ctx.vfs_file_id(), editor);
@@ -113,7 +281,193 @@ mod tests {
             flip_comma,
             r#"fn foo(x: i32,$0 y: Result<(), ()>) {}"#,
             r#"fn foo(y: Result<(), ()>, x: i32) {}"#,
-        )
+        );
+
+        check_assist_not_applicable(
+            flip_comma,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(&self,$0 a: A, b: B) {}
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+fn foo(a: i32,$0 b: i32) {}
+
+fn bar() {
+    foo(1, 2);
+    foo(3, 4);
+}
+"#,
+            r#"
+fn foo(b: i32, a: i32) {}
+
+fn bar() {
+    foo(2, 1);
+    foo(4, 3);
+}
+"#,
+        );
+
+        // TODO: Broken for recursive case.
+        //         check_assist(
+        //             flip_comma_and_usage,
+        //             r#"
+        // fn foo(a: i32,$0 b: i32) -> i32 {
+        //     a + b
+        // }
+
+        // fn bar() {
+        //     foo(foo(1, 2), foo(3, 4));
+        //     foo(foo(5, 6), foo(7, 8));
+        // }
+        // "#,
+        //             r#"
+        // fn foo(b: i32, a: i32) -> i32 {
+        //     a + b
+        // }
+
+        // fn bar() {
+        //     foo(foo(4, 3), foo(2, 1));
+        //     foo(foo(8, 7), foo(6, 5));
+        // }
+        // "#,
+        //         );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(&self, a: A,$0 b: B) {}
+}
+
+fn g() {
+    let x = C;
+    let y = C;
+
+    x.f(A, B);
+    y.f(A, B);
+
+    C::f(&x, A, B);
+    C::f(&y, A, B);
+}
+"#,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(&self, b: B, a: A) {}
+}
+
+fn g() {
+    let x = C;
+    let y = C;
+
+    x.f(B, A);
+    y.f(B, A);
+
+    C::f(&x, B, A);
+    C::f(&y, B, A);
+}
+"#,
+        );
+
+        check_assist_not_applicable(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(&self,$0 a: A, b: B) {}
+}
+
+fn g() {
+    let x = C;
+    let y = C;
+
+    x.f(A, B);
+    y.f(A, B);
+
+    C::f(&x, A, B);
+    C::f(&y, A, B);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+fn f(x: Option<i32>,$0 y: Option<i32>) {}
+
+fn g() {
+    f(1.checked_add(2), 3.checked_add(4));
+    f(1.checked_add(2), 3.checked_add(4));
+}
+"#,
+            r#"
+fn f(y: Option<i32>, x: Option<i32>) {}
+
+fn g() {
+    f(3.checked_add(4), 1.checked_add(2));
+    f(3.checked_add(4), 1.checked_add(2));
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+fn f(x: i32,$0 y: i32, z: i32) {}
+
+fn g() {
+    f(1 + 2, 3 + 4, 5 + 6);
+    f(1 + 2, 3 + 4, 5 + 6);
+}
+"#,
+            r#"
+fn f(y: i32, x: i32, z: i32) {}
+
+fn g() {
+    f(3 + 4, 1 + 2, 5 + 6);
+    f(3 + 4, 1 + 2, 5 + 6);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+fn f(x: i32, y: i32,$0 z: i32) {}
+
+fn g() {
+    f(1 + 2, 3 + 4, 5 + 6);
+    f(1 + 2, 3 + 4, 5 + 6);
+}
+"#,
+            r#"
+fn f(x: i32, z: i32, y: i32) {}
+
+fn g() {
+    f(1 + 2, 5 + 6, 3 + 4);
+    f(1 + 2, 5 + 6, 3 + 4);
+}
+"#,
+        );
     }
 
     #[test]

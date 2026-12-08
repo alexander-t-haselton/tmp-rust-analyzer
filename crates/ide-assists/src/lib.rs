@@ -292,6 +292,7 @@ mod handlers {
             flip_binexpr::flip_binexpr,
             flip_binexpr::flip_range_expr,
             flip_comma::flip_comma,
+            flip_comma::flip_comma_and_usage,
             flip_or_pattern::flip_or_pattern,
             flip_trait_bound::flip_trait_bound,
             generate_constant::generate_constant,
