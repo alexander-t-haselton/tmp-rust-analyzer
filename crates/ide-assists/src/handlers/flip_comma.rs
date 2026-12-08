@@ -1,12 +1,10 @@
+use crate::{AssistContext, AssistId, Assists};
 use ide_db::defs::Definition;
-use stdx::never;
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
     algo::non_trivia_sibling,
     ast::{self, HasArgList, syntax_factory::SyntaxFactory},
 };
-
-use crate::{AssistContext, AssistId, Assists};
 
 // Assist: flip_comma
 //
@@ -73,64 +71,19 @@ fn flip_comma_inner(
         return None;
     }
 
-    let prev_index = {
-        let mut index = 0;
-        let mut curr = prev.clone();
-
-        while let Some(prev) = non_trivia_sibling(curr, Direction::Prev) {
-            if let Some(token) = prev.as_token()
-                && token.kind() == T![,]
-            {
-                index += 1;
-            }
-
-            curr = prev;
-        }
-
-        index
-    };
+    // Disallow flipping self parameter.
+    if prev.kind() == SyntaxKind::SELF_PARAM {
+        return None;
+    }
 
     let parent = comma.parent().unwrap();
 
-    // Disallow if trying to flip self in method.
-    if let Some(node) = parent.parent()
-        && let Some(ast::Item::Fn(it)) = ast::Item::cast(node)
-        && prev_index == 0
+    // Disallow flipping usage of anything other than a parameter or tuple field list.
+    if flip_usage
+        && !ast::ParamList::can_cast(parent.kind())
+        && !ast::TupleFieldList::can_cast(parent.kind())
     {
-        let def = ctx.sema.to_def(&it).unwrap();
-
-        if def.self_param(ctx.db()).is_some() {
-            return None;
-        }
-    }
-
-    // Disallow if trying to flip usage of unsupported items.
-    if flip_usage {
-        match ast::Item::cast(parent.parent()?)? {
-            ast::Item::Fn(_) => (),
-
-            // TODO: Implement flipping usage for tuple based enum variants.
-            ast::Item::Enum(_) => return None,
-
-            // TODO: Implement flipping usage for tuple based structs.
-            ast::Item::Struct(_) => return None,
-
-            // NOTE: Not applicable.
-            ast::Item::AsmExpr(_)
-            | ast::Item::Const(_)
-            | ast::Item::ExternBlock(_)
-            | ast::Item::ExternCrate(_)
-            | ast::Item::Impl(_)
-            | ast::Item::MacroCall(_)
-            | ast::Item::MacroDef(_)
-            | ast::Item::MacroRules(_)
-            | ast::Item::Module(_)
-            | ast::Item::Static(_)
-            | ast::Item::Trait(_)
-            | ast::Item::TypeAlias(_)
-            | ast::Item::Union(_)
-            | ast::Item::Use(_) => return None,
-        }
+        return None;
     }
 
     let (assist_id, assist_label) = if flip_usage {
@@ -154,69 +107,119 @@ fn flip_comma_inner(
             editor.replace(next.clone(), prev.clone());
 
             if flip_usage {
-                match ast::Item::cast(parent.parent().unwrap()).unwrap() {
-                    ast::Item::Fn(it) => {
-                        let def = Definition::Function(ctx.sema.to_def(&it).unwrap());
+                if let Some(param_list) = ast::ParamList::cast(parent.clone()) {
+                    let prev_param = ast::Param::cast(prev.as_node().unwrap().clone()).unwrap();
+                    let prev_index =
+                        param_list.params().position(|param| param == prev_param).unwrap()
+                            + if param_list.self_param().is_some() { 1 } else { 0 };
 
-                        for (file_id, references) in def.usages(&ctx.sema).all() {
-                            let Some(first_reference) = references.first() else {
-                                continue;
-                            };
+                    let definition = Definition::Function(
+                        ctx.sema
+                            .to_def(&ast::Fn::cast(param_list.syntax().parent().unwrap()).unwrap())
+                            .unwrap(),
+                    );
 
-                            let editor = builder
-                                .make_editor(first_reference.name.syntax().as_node().unwrap());
+                    for (file_id, references) in definition.usages(&ctx.sema).all() {
+                        let Some(first_reference) = references.first() else {
+                            continue;
+                        };
 
-                            for reference in references {
-                                let callable_expr = reference
-                                    .name
-                                    .syntax()
-                                    .ancestors()
-                                    .find_map(ast::CallableExpr::cast)
-                                    .unwrap();
+                        let editor =
+                            builder.make_editor(first_reference.name.syntax().as_node().unwrap());
 
-                                // NOTE: Skip by one less argument if it's a method call.
-                                let skip = if let ast::CallableExpr::MethodCall(_) = callable_expr {
-                                    prev_index - 1
-                                } else {
-                                    prev_index
-                                };
+                        for reference in references {
+                            let mut current = reference.name.syntax().as_node().unwrap().clone();
 
-                                let mut args = callable_expr.arg_list().unwrap().args().skip(skip);
+                            let mut args = None;
 
-                                let prev = args.next().unwrap();
-                                let next = args.next().unwrap();
+                            while let Some(parent) = current.parent() {
+                                if let Some(call) = ast::CallExpr::cast(current.clone()) {
+                                    args.replace(call.arg_list().unwrap().args().skip(prev_index));
+                                    break;
+                                }
 
-                                let prev = prev.syntax().clone();
-                                let next = next.syntax().clone();
+                                if let Some(method_call) =
+                                    ast::MethodCallExpr::cast(current.clone())
+                                {
+                                    args.replace(
+                                        method_call.arg_list().unwrap().args().skip(prev_index - 1),
+                                    );
+                                    break;
+                                }
 
-                                editor.replace(prev.clone(), next.clone());
-                                editor.replace(next.clone(), prev.clone());
+                                current = parent;
                             }
 
-                            builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                            let mut args = args.unwrap();
+
+                            let prev = args.next().unwrap();
+                            let next = args.next().unwrap();
+
+                            let prev = prev.syntax();
+                            let next = next.syntax();
+
+                            editor.replace(prev.clone(), next.clone());
+                            editor.replace(next.clone(), prev.clone());
                         }
+
+                        builder.add_file_edits(file_id.file_id(ctx.db()), editor);
                     }
+                }
 
-                    // TODO: Implement flipping usage for tuple based enum variants.
-                    ast::Item::Enum(_) => never!(),
+                if let Some(field_list) = ast::TupleFieldList::cast(parent.clone()) {
+                    let prev_field =
+                        ast::TupleField::cast(prev.as_node().unwrap().clone()).unwrap();
+                    let prev_index =
+                        field_list.fields().position(|field| field == prev_field).unwrap();
 
-                    // TODO: Implement flipping usage for tuple based structs.
-                    ast::Item::Struct(_) => never!(),
+                    let definition = if let Some(it) =
+                        ast::Variant::cast(field_list.syntax().parent().unwrap())
+                    {
+                        Definition::EnumVariant(ctx.sema.to_def(&it).unwrap())
+                    } else if let Some(it) =
+                        ast::Struct::cast(field_list.syntax().parent().unwrap())
+                    {
+                        Definition::Adt(ctx.sema.to_def(&it).unwrap().into())
+                    } else {
+                        unreachable!()
+                    };
 
-                    ast::Item::AsmExpr(_)
-                    | ast::Item::Const(_)
-                    | ast::Item::ExternBlock(_)
-                    | ast::Item::ExternCrate(_)
-                    | ast::Item::Impl(_)
-                    | ast::Item::MacroCall(_)
-                    | ast::Item::MacroDef(_)
-                    | ast::Item::MacroRules(_)
-                    | ast::Item::Module(_)
-                    | ast::Item::Static(_)
-                    | ast::Item::Trait(_)
-                    | ast::Item::TypeAlias(_)
-                    | ast::Item::Union(_)
-                    | ast::Item::Use(_) => never!(),
+                    for (file_id, references) in definition.usages(&ctx.sema).all() {
+                        let Some(first_reference) = references.first() else {
+                            continue;
+                        };
+
+                        let editor =
+                            builder.make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                        for reference in references {
+                            let mut current = reference.name.syntax().as_node().unwrap().clone();
+
+                            let mut args = None;
+
+                            while let Some(parent) = current.parent() {
+                                if let Some(call) = ast::CallExpr::cast(current.clone()) {
+                                    args.replace(call.arg_list().unwrap().args().skip(prev_index));
+                                    break;
+                                }
+
+                                current = parent;
+                            }
+
+                            let mut args = args.unwrap();
+
+                            let prev = args.next().unwrap();
+                            let next = args.next().unwrap();
+
+                            let prev = prev.syntax();
+                            let next = next.syntax();
+
+                            editor.replace(prev.clone(), next.clone());
+                            editor.replace(next.clone(), prev.clone());
+                        }
+
+                        builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                    }
                 }
             }
         }
@@ -465,6 +468,132 @@ fn f(x: i32, z: i32, y: i32) {}
 fn g() {
     f(1 + 2, 5 + 6, 3 + 4);
     f(1 + 2, 5 + 6, 3 + 4);
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn flip_comma_and_usage_works_for_tuple_structs() {
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A(i32,$0 i32);
+
+fn main() {
+    A(1, 2);
+    A(3, 4);
+}
+"#,
+            r#"
+struct A(i32, i32);
+
+fn main() {
+    A(2, 1);
+    A(4, 3);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A(i32,$0 i32, i32);
+
+fn main() {
+    A(1, 2, 3);
+    A(4, 5, 6);
+}
+"#,
+            r#"
+struct A(i32, i32, i32);
+
+fn main() {
+    A(2, 1, 3);
+    A(5, 4, 6);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A(i32, i32,$0 i32);
+
+fn main() {
+    A(1, 2, 3);
+    A(4, 5, 6);
+}
+"#,
+            r#"
+struct A(i32, i32, i32);
+
+fn main() {
+    A(1, 3, 2);
+    A(4, 6, 5);
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn flip_comma_and_usage_works_for_tuple_enum_variants() {
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+enum A {
+    B(i32,$0 i32),
+    C(i32, i32),
+
+fn main() {
+    A::B(1, 2);
+    A::B(3, 4);
+
+    A::C(1, 2);
+    A::C(3, 4);
+}
+"#,
+            r#"
+enum A {
+    B(i32, i32),
+    C(i32, i32),
+
+fn main() {
+    A::B(2, 1);
+    A::B(4, 3);
+
+    A::C(1, 2);
+    A::C(3, 4);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+enum A {
+    B(i32, i32),
+    C(i32,$0 i32),
+
+fn main() {
+    A::B(1, 2);
+    A::B(3, 4);
+
+    A::C(1, 2);
+    A::C(3, 4);
+}
+"#,
+            r#"
+enum A {
+    B(i32, i32),
+    C(i32, i32),
+
+fn main() {
+    A::B(1, 2);
+    A::B(3, 4);
+
+    A::C(2, 1);
+    A::C(4, 3);
 }
 "#,
         );
