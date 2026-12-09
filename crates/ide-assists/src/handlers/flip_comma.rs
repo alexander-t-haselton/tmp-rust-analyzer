@@ -412,10 +412,7 @@ fn flip_comma_inner(
                                         );
                                     }
                                     // (*, .., next, *)
-                                    else {
-                                        // Shouldn't fire as we've covered the all the rest of the cases.
-                                        assert!(next_reverse_index < rest_reverse_index);
-
+                                    else if next_reverse_index < rest_reverse_index {
                                         let mut fields = struct_pat.fields().skip(
                                             rest_index + rest_reverse_index - next_reverse_index,
                                         );
@@ -426,6 +423,8 @@ fn flip_comma_inner(
                                             Position::after(next.syntax()),
                                             prev_as_underscore(),
                                         );
+                                    } else {
+                                        // Nothing to do.
                                     }
 
                                     break;
@@ -1470,6 +1469,30 @@ fn main() {
     let T(a, /*x*/ .., /*y*/ _, /*z*/ c) = T(1, 2, 4, 3) else {
         return;
     };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+enum Test {
+	A(i32, i32, i32,$0 i32, i32),
+	B(i32, i32, i32, i32, i32),
+}
+
+fn foo() {
+	if let Test::A(1, 2, .., 5) = Test::A(1, 2, 3, 4, 5) {}
+}
+"#,
+            r#"
+enum Test {
+	A(i32, i32, i32, i32, i32),
+	B(i32, i32, i32, i32, i32),
+}
+
+fn foo() {
+	if let Test::A(1, 2, .., 5) = Test::A(1, 2, 4, 3, 5) {}
 }
 "#,
         );
