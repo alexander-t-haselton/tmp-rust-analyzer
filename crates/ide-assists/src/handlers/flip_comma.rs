@@ -2,8 +2,9 @@ use crate::{AssistContext, AssistId, Assists};
 use ide_db::defs::Definition;
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
-    algo::non_trivia_sibling,
+    algo::{non_trivia_sibling, skip_whitespace_token},
     ast::{self, HasArgList, HasGenericArgs, syntax_factory::SyntaxFactory},
+    syntax_editor::Position,
 };
 
 // Assist: flip_comma
@@ -50,6 +51,7 @@ pub(crate) fn flip_comma_and_usage(acc: &mut Assists, ctx: &AssistContext<'_, '_
     flip_comma_inner(acc, ctx, true)
 }
 
+// FIXME: Allow flipping tuple type (argument in function signature or field in struct for example).
 fn flip_comma_inner(
     acc: &mut Assists,
     ctx: &AssistContext<'_, '_>,
@@ -170,11 +172,6 @@ fn flip_comma_inner(
                 }
 
                 if let Some(field_list) = ast::TupleFieldList::cast(parent.clone()) {
-                    let prev_field =
-                        ast::TupleField::cast(prev.as_node().unwrap().clone()).unwrap();
-                    let prev_index =
-                        field_list.fields().position(|field| field == prev_field).unwrap();
-
                     let definition = if let Some(it) =
                         ast::Variant::cast(field_list.syntax().parent().unwrap())
                     {
@@ -187,6 +184,66 @@ fn flip_comma_inner(
                         unreachable!()
                     };
 
+                    let prev_field =
+                        ast::TupleField::cast(prev.as_node().unwrap().clone()).unwrap();
+                    let next_field =
+                        ast::TupleField::cast(next.as_node().unwrap().clone()).unwrap();
+
+                    let prev_index =
+                        field_list.fields().position(|field| field == prev_field).unwrap();
+                    let next_index = prev_index + 1;
+
+                    let prev_field_definition =
+                        Definition::Field(ctx.sema.to_def(&prev_field).unwrap());
+                    let next_field_definition =
+                        Definition::Field(ctx.sema.to_def(&next_field).unwrap());
+
+                    for (file_id, prev_references) in prev_field_definition.usages(&ctx.sema).all()
+                    {
+                        let Some(first_reference) = prev_references.first() else {
+                            continue;
+                        };
+
+                        let editor =
+                            builder.make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                        for prev_reference in prev_references {
+                            let prev = prev_reference.name.syntax();
+                            let next = editor
+                                .make()
+                                .name_ref(next_field_definition.name(ctx.db()).unwrap().as_str())
+                                .syntax()
+                                .clone();
+
+                            editor.replace(prev, next);
+                        }
+
+                        builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                    }
+
+                    for (file_id, next_references) in next_field_definition.usages(&ctx.sema).all()
+                    {
+                        let Some(first_reference) = next_references.first() else {
+                            continue;
+                        };
+
+                        let editor =
+                            builder.make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                        for next_reference in next_references {
+                            let next = next_reference.name.syntax();
+                            let prev = editor
+                                .make()
+                                .name_ref(prev_field_definition.name(ctx.db()).unwrap().as_str())
+                                .syntax()
+                                .clone();
+
+                            editor.replace(next, prev);
+                        }
+
+                        builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                    }
+
                     for (file_id, references) in definition.usages(&ctx.sema).all() {
                         let Some(first_reference) = references.first() else {
                             continue;
@@ -198,28 +255,183 @@ fn flip_comma_inner(
                         for reference in references {
                             let mut current = reference.name.syntax().as_node().unwrap().clone();
 
-                            let mut args = None;
-
                             while let Some(parent) = current.parent() {
                                 if let Some(call) = ast::CallExpr::cast(current.clone()) {
-                                    args.replace(call.arg_list().unwrap().args().skip(prev_index));
+                                    let mut args = call.arg_list().unwrap().args().skip(prev_index);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|arg| arg.syntax());
+                                    let next = next.as_ref().map(|arg| arg.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
+                                if let Some(struct_pat) = ast::TupleStructPat::cast(current.clone())
+                                {
+                                    let def_field_count = field_list.fields().count();
+                                    let pat_field_count = struct_pat.fields().count();
+
+                                    let rest_index = struct_pat
+                                        .fields()
+                                        .position(|pat| ast::RestPat::can_cast(pat.syntax().kind()))
+                                        .unwrap_or(pat_field_count);
+
+                                    let prev_reverse_index = def_field_count - prev_index;
+                                    let next_reverse_index = def_field_count - next_index;
+                                    let rest_reverse_index = pat_field_count - rest_index;
+
+                                    let prev_as_underscore = || {
+                                        let make = editor.make();
+
+                                        vec![
+                                            make.token(T![,]).into(),
+                                            make.whitespace(" ").into(),
+                                            make.token(T![_]).into(),
+                                        ]
+                                    };
+
+                                    let next_as_underscore = || {
+                                        let make = editor.make();
+
+                                        vec![
+                                            make.token(T![_]).into(),
+                                            make.token(T![,]).into(),
+                                            make.whitespace(" ").into(),
+                                        ]
+                                    };
+
+                                    // T(*, prev, next, *, .., *)
+                                    if next_index < rest_index {
+                                        let mut fields = struct_pat.fields().skip(prev_index);
+
+                                        let prev_field = fields.next().unwrap();
+                                        let next_field = fields.next().unwrap();
+
+                                        let prev_syntax = prev_field.syntax();
+                                        let next_syntax = next_field.syntax();
+
+                                        let contains_non_whitespace_trivia = skip_whitespace_token(
+                                            next_syntax
+                                                .first_token()
+                                                .unwrap()
+                                                .prev_token()
+                                                .unwrap(),
+                                            Direction::Prev,
+                                        )
+                                        .unwrap()
+                                        .kind()
+                                        .is_trivia();
+
+                                        // Remove redundant underscore.
+                                        if let ast::Pat::WildcardPat(_) = prev_field
+                                            && next_index + 1 == rest_index
+                                            && !contains_non_whitespace_trivia
+                                        {
+                                            editor.delete_all(
+                                                prev_syntax.clone().into()
+                                                    ..=next_syntax.prev_sibling_or_token().unwrap(),
+                                            );
+                                        } else {
+                                            editor
+                                                .replace(prev_syntax.clone(), next_syntax.clone());
+                                            editor
+                                                .replace(next_syntax.clone(), prev_syntax.clone());
+                                        }
+                                    }
+                                    // T(*, .., *, prev, next, *)
+                                    else if prev_reverse_index < rest_reverse_index {
+                                        let mut fields = struct_pat.fields().skip(
+                                            rest_index + rest_reverse_index - prev_reverse_index,
+                                        );
+
+                                        let prev_field = fields.next().unwrap();
+                                        let next_field = fields.next().unwrap();
+
+                                        let prev_syntax = prev_field.syntax();
+                                        let next_syntax = next_field.syntax();
+
+                                        let contains_non_whitespace_trivia = skip_whitespace_token(
+                                            next_syntax
+                                                .first_token()
+                                                .unwrap()
+                                                .prev_token()
+                                                .unwrap(),
+                                            Direction::Prev,
+                                        )
+                                        .unwrap()
+                                        .kind()
+                                        .is_trivia();
+
+                                        // Remove redundant underscore.
+                                        if let ast::Pat::WildcardPat(_) = next_field
+                                            && prev_index - 1 == rest_index
+                                            && !contains_non_whitespace_trivia
+                                        {
+                                            editor.delete_all(
+                                                prev_syntax.next_sibling_or_token().unwrap()
+                                                    ..=next_syntax.clone().into(),
+                                            );
+                                        } else {
+                                            editor
+                                                .replace(prev_syntax.clone(), next_syntax.clone());
+                                            editor
+                                                .replace(next_syntax.clone(), prev_syntax.clone());
+                                        }
+                                    }
+                                    // T(*, prev, .., next, *)
+                                    else if prev_index < rest_index
+                                        && next_reverse_index < rest_reverse_index
+                                    {
+                                        let mut fields = struct_pat.fields().skip(prev_index);
+
+                                        let prev = fields.next().unwrap();
+                                        let next = fields.nth(1).unwrap();
+
+                                        let prev = prev.syntax();
+                                        let next = next.syntax();
+
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+                                    // (*, prev, .., *)
+                                    else if prev_index < rest_index {
+                                        let mut fields = struct_pat.fields().skip(prev_index);
+
+                                        let prev = fields.next().unwrap();
+
+                                        editor.insert_all(
+                                            Position::before(prev.syntax()),
+                                            next_as_underscore(),
+                                        );
+                                    }
+                                    // (*, .., next, *)
+                                    else {
+                                        // Shouldn't fire as we've covered the all the rest of the cases.
+                                        assert!(next_reverse_index < rest_reverse_index);
+
+                                        let mut fields = struct_pat.fields().skip(
+                                            rest_index + rest_reverse_index - next_reverse_index,
+                                        );
+
+                                        let next = fields.next().unwrap();
+
+                                        editor.insert_all(
+                                            Position::after(next.syntax()),
+                                            prev_as_underscore(),
+                                        );
+                                    }
+
                                     break;
                                 }
 
                                 current = parent;
-                            }
-
-                            if let Some(mut args) = args {
-                                let prev = args.next();
-                                let next = args.next();
-
-                                let prev = prev.as_ref().map(|prev| prev.syntax());
-                                let next = next.as_ref().map(|next| next.syntax());
-
-                                if let Some((prev, next)) = prev.zip(next) {
-                                    editor.replace(prev.clone(), next.clone());
-                                    editor.replace(next.clone(), prev.clone());
-                                }
                             }
                         }
 
@@ -564,6 +776,13 @@ fn main() {
     A(1);
     A();
     A;
+
+    let a = A(1, 2);
+
+    a.0;
+    a.0;
+    a.1;
+    a.1;
 }
 "#,
             r#"
@@ -575,6 +794,13 @@ fn main() {
     A(1);
     A();
     A;
+
+    let a = A(2, 1);
+
+    a.1;
+    a.1;
+    a.0;
+    a.0;
 }
 "#,
         );
@@ -628,6 +854,7 @@ fn main() {
 enum A {
     B(i32,$0 i32),
     C(i32, i32),
+}
 
 fn main() {
     A::B(1, 2);
@@ -635,12 +862,23 @@ fn main() {
 
     A::C(1, 2);
     A::C(3, 4);
+
+    let x = match b {
+        A::B(x, y) => x,
+        A::C(x, y) => x,
+    };
+
+    let y = match b {
+        A::B(x, y) => y,
+        A::C(x, y) => y,
+    };
 }
 "#,
             r#"
 enum A {
     B(i32, i32),
     C(i32, i32),
+}
 
 fn main() {
     A::B(2, 1);
@@ -648,6 +886,16 @@ fn main() {
 
     A::C(1, 2);
     A::C(3, 4);
+
+    let x = match b {
+        A::B(y, x) => x,
+        A::C(x, y) => x,
+    };
+
+    let y = match b {
+        A::B(y, x) => y,
+        A::C(x, y) => y,
+    };
 }
 "#,
         );
@@ -658,6 +906,7 @@ fn main() {
 enum A {
     B(i32, i32),
     C(i32,$0 i32),
+}
 
 fn main() {
     A::B(1, 2);
@@ -665,12 +914,23 @@ fn main() {
 
     A::C(1, 2);
     A::C(3, 4);
+
+    let x = match b {
+        A::B(x, y) => x,
+        A::C(x, y) => x,
+    };
+
+    let y = match b {
+        A::B(x, y) => y,
+        A::C(x, y) => y,
+    };
 }
 "#,
             r#"
 enum A {
     B(i32, i32),
     C(i32, i32),
+}
 
 fn main() {
     A::B(1, 2);
@@ -678,6 +938,16 @@ fn main() {
 
     A::C(2, 1);
     A::C(4, 3);
+
+    let x = match b {
+        A::B(x, y) => x,
+        A::C(y, x) => x,
+    };
+
+    let y = match b {
+        A::B(x, y) => y,
+        A::C(y, x) => y,
+    };
 }
 "#,
         );
@@ -956,6 +1226,251 @@ struct A;
 struct B;
 struct C;
 struct D;
+"#,
+        );
+    }
+
+    #[test]
+    fn flip_comma_and_usage_works_for_tuple_struct_patterns() {
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32,$0 i32, i32, i32);
+
+fn main() {
+    let T(a, b, c, d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(b, a, c, d) = T(2, 1, 3, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32,$0 i32, i32);
+
+fn main() {
+    let T(a, b, c, d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, c, b, d) = T(1, 3, 2, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32,$0 i32, i32, i32);
+
+fn main() {
+    let T(a, b, ..) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(b, a, ..) = T(2, 1, 3, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32, i32,$0 i32);
+
+fn main() {
+    let T(a, .., c, d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, .., d, c) = T(1, 2, 4, 3) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32,$0 i32, i32);
+
+fn main() {
+    let T(a, b, .., c, d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, c, .., b, d) = T(1, 3, 2, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32,$0 i32, i32, i32);
+
+fn main() {
+    let T(a, .., d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(_, a, .., d) = T(2, 1, 3, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+        struct T(i32,$0 i32, i32, i32);
+
+        fn main() {
+            let T(_, b, .., d) = T(1, 2, 3, 4) else {
+                return;
+            };
+        }
+        "#,
+            r#"
+        struct T(i32, i32, i32, i32);
+
+        fn main() {
+            let T(b, .., d) = T(2, 1, 3, 4) else {
+                return;
+            };
+        }
+        "#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32,$0 i32, i32, i32);
+
+fn main() {
+    let T(/*x*/ _, /*y*/ b, /*z*/ .., d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(/*x*/ b, /*y*/ _, /*z*/ .., d) = T(2, 1, 3, 4) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32, i32,$0 i32);
+
+fn main() {
+    let T(a, .., d) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, .., d, _) = T(1, 2, 4, 3) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32, i32,$0 i32);
+
+fn main() {
+    let T(a, .., c, _) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, .., c) = T(1, 2, 4, 3) else {
+        return;
+    };
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct T(i32, i32, i32,$0 i32);
+
+fn main() {
+    let T(a, /*x*/ .., /*y*/ c, /*z*/ _) = T(1, 2, 3, 4) else {
+        return;
+    };
+}
+"#,
+            r#"
+struct T(i32, i32, i32, i32);
+
+fn main() {
+    let T(a, /*x*/ .., /*y*/ _, /*z*/ c) = T(1, 2, 4, 3) else {
+        return;
+    };
+}
 "#,
         );
     }
