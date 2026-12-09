@@ -3,7 +3,7 @@ use ide_db::defs::Definition;
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
     algo::{non_trivia_sibling, skip_whitespace_token},
-    ast::{self, HasArgList, HasGenericArgs, syntax_factory::SyntaxFactory},
+    ast::{self, HasArgList, HasGenericArgs, HasGenericParams, syntax_factory::SyntaxFactory},
     syntax_editor::Position,
 };
 
@@ -84,7 +84,14 @@ fn flip_comma_inner(
     if flip_usage
         && !ast::ParamList::can_cast(parent.kind())
         && !ast::TupleFieldList::can_cast(parent.kind())
-        && !ast::GenericParamList::can_cast(parent.kind())
+        && !ast::GenericParamList::cast(parent.clone()).is_some_and(|it| {
+            let Some(parent) = it.syntax().parent() else { return false };
+            ast::Enum::can_cast(parent.kind())
+                || ast::Fn::can_cast(parent.kind())
+                || ast::Struct::can_cast(parent.kind())
+                || ast::Trait::can_cast(parent.kind())
+                || ast::TypeAlias::can_cast(parent.kind())
+        })
     {
         return None;
     }
@@ -112,9 +119,12 @@ fn flip_comma_inner(
             if flip_usage {
                 if let Some(param_list) = ast::ParamList::cast(parent.clone()) {
                     let prev_param = ast::Param::cast(prev.as_node().unwrap().clone()).unwrap();
-                    let prev_index =
-                        param_list.params().position(|param| param == prev_param).unwrap()
-                            + if param_list.self_param().is_some() { 1 } else { 0 };
+
+                    let prev_index_without_self =
+                        param_list.params().position(|param| param == prev_param).unwrap();
+
+                    let prev_index = prev_index_without_self
+                        + if param_list.self_param().is_some() { 1 } else { 0 };
 
                     let definition = Definition::Function(
                         ctx.sema
@@ -133,37 +143,65 @@ fn flip_comma_inner(
                         for reference in references {
                             let mut current = reference.name.syntax().as_node().unwrap().clone();
 
-                            let mut args = None;
-
                             while let Some(parent) = current.parent() {
-                                if let Some(call) = ast::CallExpr::cast(current.clone()) {
-                                    args.replace(call.arg_list().unwrap().args().skip(prev_index));
+                                if let Some(it) =
+                                    ast::Fn::cast(current.clone()).and_then(|it| it.param_list())
+                                {
+                                    let mut params = it.params().skip(prev_index_without_self);
+
+                                    let prev = params.next();
+                                    let next = params.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
                                     break;
                                 }
 
-                                if let Some(method_call) =
-                                    ast::MethodCallExpr::cast(current.clone())
+                                if let Some(it) = ast::CallExpr::cast(current.clone())
+                                    .and_then(|it| it.arg_list())
                                 {
-                                    args.replace(
-                                        method_call.arg_list().unwrap().args().skip(prev_index - 1),
-                                    );
+                                    let mut args = it.args().skip(prev_index);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
+                                if let Some(it) = ast::MethodCallExpr::cast(current.clone())
+                                    .and_then(|it| it.arg_list())
+                                {
+                                    let mut args = it.args().skip(prev_index - 1);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
                                     break;
                                 }
 
                                 current = parent;
-                            }
-
-                            if let Some(mut args) = args {
-                                let prev = args.next();
-                                let next = args.next();
-
-                                let prev = prev.as_ref().map(|prev| prev.syntax());
-                                let next = next.as_ref().map(|next| next.syntax());
-
-                                if let Some((prev, next)) = prev.zip(next) {
-                                    editor.replace(prev.clone(), next.clone());
-                                    editor.replace(next.clone(), prev.clone());
-                                }
                             }
                         }
 
@@ -473,31 +511,65 @@ fn flip_comma_inner(
                         for reference in references {
                             let mut current = reference.name.syntax().as_node().unwrap().clone();
 
-                            let mut args = None;
-
                             while let Some(parent) = current.parent() {
-                                if let Some(generic_arg_list) =
-                                    ast::PathSegment::cast(current.clone())
-                                        .and_then(|segment| segment.generic_arg_list())
+                                if let Some(it) = ast::AssocTypeArg::cast(current.clone())
+                                    .and_then(|it| it.generic_arg_list())
                                 {
-                                    args.replace(generic_arg_list.generic_args().skip(prev_index));
+                                    let mut args = it.generic_args().skip(prev_index);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
+                                if let Some(it) = ast::TypeAlias::cast(current.clone())
+                                    .and_then(|it| it.generic_param_list())
+                                {
+                                    let mut params = it.generic_params().skip(prev_index);
+
+                                    let prev = params.next();
+                                    let next = params.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
+                                if let Some(it) = ast::PathSegment::cast(current.clone())
+                                    .and_then(|it| it.generic_arg_list())
+                                {
+                                    let mut args = it.generic_args().skip(prev_index);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
                                     break;
                                 }
 
                                 current = parent;
-                            }
-
-                            if let Some(mut args) = args {
-                                let prev = args.next();
-                                let next = args.next();
-
-                                let prev = prev.as_ref().map(|prev| prev.syntax());
-                                let next = next.as_ref().map(|next| next.syntax());
-
-                                if let Some((prev, next)) = prev.zip(next) {
-                                    editor.replace(prev.clone(), next.clone());
-                                    editor.replace(next.clone(), prev.clone());
-                                }
                             }
                         }
 
@@ -953,6 +1025,24 @@ fn main() {
     }
 
     #[test]
+    fn flip_comma_and_usage_not_applicable_for_tuple_type() {
+        // FIXME: Make it applicable.
+        check_assist_not_applicable(
+            flip_comma_and_usage,
+            r#"
+fn foo<A, B>(x: (A,$0 B)) -> (B, A) {
+    (x.1, x.0)
+}
+
+fn bar() {
+    foo(1, 2);
+    foo(3, 4);
+}
+"#,
+        );
+    }
+
+    #[test]
     fn flip_comma_and_usage_works_for_generic_param_list() {
         check_assist(
             flip_comma_and_usage,
@@ -1014,6 +1104,18 @@ fn bar() {
 "#,
         );
 
+        check_assist_not_applicable(
+            flip_comma_and_usage,
+            r#"
+struct Pair<L, R> {
+    l: L,
+    r: R,
+}
+
+impl<A,$0 B> Pair<A, B> {}
+"#,
+        );
+
         check_assist(
             flip_comma_and_usage,
             r#"
@@ -1021,6 +1123,9 @@ struct Pair<L,$0 R> {
     l: L,
     r: R,
 }
+
+impl<A, B> Pair<A, B> {}
+impl<C, D> Pair<C, D> {}
 
 struct Test<A, B, C, D> {
     x: Pair<A, B>,
@@ -1050,6 +1155,9 @@ struct Pair<R, L> {
     l: L,
     r: R,
 }
+
+impl<A, B> Pair<B, A> {}
+impl<C, D> Pair<D, C> {}
 
 struct Test<A, B, C, D> {
     x: Pair<B, A>,
@@ -1147,8 +1255,8 @@ trait Trait<X,$0 Y> {
 
 struct Test<T, U>
 where
-    T: Trait<A, B, Z = C, W = D>,
-    U: Trait<C, D, Z = A, W = B>,
+    T: Trait<A, B, Out<C, D> = (C, D)>,
+    U: Trait<C, D, Out<A, B> = (A, B)>,
 {
     t: T,
     u: U,
@@ -1158,6 +1266,14 @@ struct A;
 struct B;
 struct C;
 struct D;
+
+impl Trait<A, B> for () {
+    type Out<Z, W> = (Z, W);
+
+    fn foo<Z, W>(x: A, y: B) -> Self::Out<Z, W> {
+        todo!()
+    }
+}
 "#,
             r#"
 trait Trait<Y, X> {
@@ -1168,8 +1284,8 @@ trait Trait<Y, X> {
 
 struct Test<T, U>
 where
-    T: Trait<B, A, Z = C, W = D>,
-    U: Trait<D, C, Z = A, W = B>,
+    T: Trait<B, A, Out<C, D> = (C, D)>,
+    U: Trait<D, C, Out<A, B> = (A, B)>,
 {
     t: T,
     u: U,
@@ -1179,6 +1295,14 @@ struct A;
 struct B;
 struct C;
 struct D;
+
+impl Trait<B, A> for () {
+    type Out<Z, W> = (Z, W);
+
+    fn foo<Z, W>(x: A, y: B) -> Self::Out<Z, W> {
+        todo!()
+    }
+}
 "#,
         );
 
@@ -1193,8 +1317,8 @@ trait Trait<X, Y> {
 
 struct Test<T, U>
 where
-    T: Trait<A, B, Z = C, W = D>,
-    U: Trait<C, D, Z = A, W = B>,
+    T: Trait<A, B, Out<C, D> = (C, D)>,
+    U: Trait<C, D, Out<A, B> = (A, B)>,
 {
     t: T,
     u: U,
@@ -1204,6 +1328,14 @@ struct A;
 struct B;
 struct C;
 struct D;
+
+impl Trait<A, B> for () {
+    type Out<Z, W> = (Z, W);
+
+    fn foo<Z, W>(x: A, y: B) -> Self::Out<Z, W> {
+        todo!()
+    }
+}
 "#,
             r#"
 trait Trait<X, Y> {
@@ -1214,8 +1346,8 @@ trait Trait<X, Y> {
 
 struct Test<T, U>
 where
-    T: Trait<A, B, Z = C, W = D>,
-    U: Trait<C, D, Z = A, W = B>,
+    T: Trait<A, B, Out<D, C> = (C, D)>,
+    U: Trait<C, D, Out<B, A> = (A, B)>,
 {
     t: T,
     u: U,
@@ -1225,6 +1357,14 @@ struct A;
 struct B;
 struct C;
 struct D;
+
+impl Trait<A, B> for () {
+    type Out<W, Z> = (Z, W);
+
+    fn foo<Z, W>(x: A, y: B) -> Self::Out<W, Z> {
+        todo!()
+    }
+}
 "#,
         );
     }
@@ -1493,6 +1633,55 @@ enum Test {
 
 fn foo() {
 	if let Test::A(1, 2, .., 5) = Test::A(1, 2, 4, 3, 5) {}
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn flip_comma_and_usage_works_for_traits() {
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+trait Trait {
+    fn foo(&self, a: A,$0 b: B);
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+impl Trait for C { fn foo(&self, a: A, b: B) {} }
+impl Trait for D { fn foo(&self, a: A, b: B) {} }
+
+fn main() {
+    C.foo(A, B);
+    D.foo(A, B);
+
+    C::foo(&C, A, B);
+    D::foo(&D, A, B);
+}
+"#,
+            r#"
+trait Trait {
+    fn foo(&self, b: B, a: A);
+}
+
+struct A;
+struct B;
+struct C;
+struct D;
+
+impl Trait for C { fn foo(&self, b: B, a: A) {} }
+impl Trait for D { fn foo(&self, b: B, a: A) {} }
+
+fn main() {
+    C.foo(B, A);
+    D.foo(B, A);
+
+    C::foo(&C, B, A);
+    D::foo(&D, B, A);
 }
 "#,
         );
