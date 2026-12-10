@@ -1,10 +1,13 @@
 use crate::{AssistContext, AssistId, Assists};
-use ide_db::defs::Definition;
+use ide_db::{
+    defs::Definition,
+    search::{FileReference, FileReferenceNode},
+};
 use syntax::{
     AstNode, Direction, NodeOrToken, SyntaxKind, SyntaxToken, T,
     algo::{non_trivia_sibling, skip_whitespace_token},
     ast::{self, HasArgList, HasGenericArgs, HasGenericParams, syntax_factory::SyntaxFactory},
-    syntax_editor::Position,
+    syntax_editor::{Element, Position, SyntaxEditor},
 };
 
 // Assist: flip_comma
@@ -82,6 +85,7 @@ fn flip_comma_inner(
 
     // Disallow flipping usage of non-type level lists.
     if flip_usage
+        // FIXME: Support tuples.
         && !ast::ParamList::can_cast(parent.kind())
         && !ast::TupleFieldList::can_cast(parent.kind())
         && !ast::GenericParamList::cast(parent.clone()).is_some_and(|it| {
@@ -113,8 +117,7 @@ fn flip_comma_inner(
             let new_tree = flip_tree(parent.clone(), comma, editor.make());
             editor.replace(parent.syntax(), new_tree.syntax());
         } else {
-            editor.replace(prev.clone(), next.clone());
-            editor.replace(next.clone(), prev.clone());
+            swap_elements(&editor, &prev, &next);
 
             if flip_usage {
                 if let Some(param_list) = ast::ParamList::cast(parent.clone()) {
@@ -141,67 +144,45 @@ fn flip_comma_inner(
                             builder.make_editor(first_reference.name.syntax().as_node().unwrap());
 
                         for reference in references {
-                            let mut current = reference.name.syntax().as_node().unwrap().clone();
+                            if let Some(it) = get_fn_from_file_reference(&reference) {
+                                let Some(it) = it.param_list() else {
+                                    continue;
+                                };
 
-                            while let Some(parent) = current.parent() {
-                                if let Some(it) =
-                                    ast::Fn::cast(current.clone()).and_then(|it| it.param_list())
-                                {
-                                    let mut params = it.params().skip(prev_index_without_self);
+                                let mut params = it.params().skip(prev_index_without_self);
 
-                                    let prev = params.next();
-                                    let next = params.next();
+                                let prev = params.next();
+                                let next = params.next();
 
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(it) = get_call_expr_from_file_reference(&reference) {
+                                let Some(it) = it.arg_list() else {
+                                    continue;
+                                };
 
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
+                                let mut args = it.args().skip(prev_index);
 
-                                    break;
-                                }
+                                let prev = args.next();
+                                let next = args.next();
 
-                                if let Some(it) = ast::CallExpr::cast(current.clone())
-                                    .and_then(|it| it.arg_list())
-                                {
-                                    let mut args = it.args().skip(prev_index);
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(it) =
+                                get_method_call_expr_from_file_reference(&reference)
+                            {
+                                let Some(it) = it.arg_list() else {
+                                    continue;
+                                };
 
-                                    let prev = args.next();
-                                    let next = args.next();
+                                let mut args = it.args().skip(prev_index_without_self);
 
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
+                                let prev = args.next();
+                                let next = args.next();
 
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-
-                                    break;
-                                }
-
-                                if let Some(it) = ast::MethodCallExpr::cast(current.clone())
-                                    .and_then(|it| it.arg_list())
-                                {
-                                    let mut args = it.args().skip(prev_index - 1);
-
-                                    let prev = args.next();
-                                    let next = args.next();
-
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
-
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-
-                                    break;
-                                }
-
-                                current = parent;
+                                try_swap_nodes(&editor, prev, next);
+                            } else if get_path_expr_from_file_reference(&reference).is_some() {
+                                // When call expression is missing parentheses.
+                            } else {
+                                unreachable!();
                             }
                         }
 
@@ -291,184 +272,147 @@ fn flip_comma_inner(
                             builder.make_editor(first_reference.name.syntax().as_node().unwrap());
 
                         for reference in references {
-                            let mut current = reference.name.syntax().as_node().unwrap().clone();
+                            if let Some(it) = get_call_expr_from_file_reference(&reference) {
+                                let Some(it) = it.arg_list() else {
+                                    continue;
+                                };
 
-                            while let Some(parent) = current.parent() {
-                                if let Some(call) = ast::CallExpr::cast(current.clone()) {
-                                    let mut args = call.arg_list().unwrap().args().skip(prev_index);
+                                let mut args = it.args().skip(prev_index);
 
-                                    let prev = args.next();
-                                    let next = args.next();
+                                let prev = args.next();
+                                let next = args.next();
 
-                                    let prev = prev.as_ref().map(|arg| arg.syntax());
-                                    let next = next.as_ref().map(|arg| arg.syntax());
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(struct_pat) =
+                                get_tuple_struct_pat_from_file_reference(&reference)
+                            {
+                                let def_field_count = field_list.fields().count();
+                                let pat_field_count = struct_pat.fields().count();
 
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
+                                let rest_index = struct_pat
+                                    .fields()
+                                    .position(|pat| ast::RestPat::can_cast(pat.syntax().kind()))
+                                    .unwrap_or(pat_field_count);
 
-                                    break;
-                                }
+                                let prev_reverse_index = def_field_count - prev_index;
+                                let next_reverse_index = def_field_count - next_index;
+                                let rest_reverse_index = pat_field_count - rest_index;
 
-                                if let Some(struct_pat) = ast::TupleStructPat::cast(current.clone())
-                                {
-                                    let def_field_count = field_list.fields().count();
-                                    let pat_field_count = struct_pat.fields().count();
+                                let prev_as_underscore = || {
+                                    let make = editor.make();
 
-                                    let rest_index = struct_pat
-                                        .fields()
-                                        .position(|pat| ast::RestPat::can_cast(pat.syntax().kind()))
-                                        .unwrap_or(pat_field_count);
+                                    vec![
+                                        make.token(T![,]).into(),
+                                        make.whitespace(" ").into(),
+                                        make.token(T![_]).into(),
+                                    ]
+                                };
 
-                                    let prev_reverse_index = def_field_count - prev_index;
-                                    let next_reverse_index = def_field_count - next_index;
-                                    let rest_reverse_index = pat_field_count - rest_index;
+                                let next_as_underscore = || {
+                                    let make = editor.make();
 
-                                    let prev_as_underscore = || {
-                                        let make = editor.make();
+                                    vec![
+                                        make.token(T![_]).into(),
+                                        make.token(T![,]).into(),
+                                        make.whitespace(" ").into(),
+                                    ]
+                                };
 
-                                        vec![
-                                            make.token(T![,]).into(),
-                                            make.whitespace(" ").into(),
-                                            make.token(T![_]).into(),
-                                        ]
-                                    };
+                                let pat_contains_non_whitespace_trivia = |pat: &ast::Pat| {
+                                    skip_whitespace_token(
+                                        pat.syntax().first_token().unwrap().prev_token().unwrap(),
+                                        Direction::Prev,
+                                    )
+                                    .unwrap()
+                                    .kind()
+                                    .is_trivia()
+                                };
 
-                                    let next_as_underscore = || {
-                                        let make = editor.make();
+                                // T(*, prev, next, *, .., *)
+                                if next_index < rest_index {
+                                    let mut fields = struct_pat.fields().skip(prev_index);
 
-                                        vec![
-                                            make.token(T![_]).into(),
-                                            make.token(T![,]).into(),
-                                            make.whitespace(" ").into(),
-                                        ]
-                                    };
+                                    let prev = fields.next().unwrap();
+                                    let next = fields.next().unwrap();
 
-                                    // T(*, prev, next, *, .., *)
-                                    if next_index < rest_index {
-                                        let mut fields = struct_pat.fields().skip(prev_index);
-
-                                        let prev_field = fields.next().unwrap();
-                                        let next_field = fields.next().unwrap();
-
-                                        let prev_syntax = prev_field.syntax();
-                                        let next_syntax = next_field.syntax();
-
-                                        let contains_non_whitespace_trivia = skip_whitespace_token(
-                                            next_syntax
-                                                .first_token()
-                                                .unwrap()
-                                                .prev_token()
-                                                .unwrap(),
-                                            Direction::Prev,
-                                        )
-                                        .unwrap()
-                                        .kind()
-                                        .is_trivia();
-
-                                        // Remove redundant underscore.
-                                        if let ast::Pat::WildcardPat(_) = prev_field
-                                            && next_index + 1 == rest_index
-                                            && !contains_non_whitespace_trivia
-                                        {
-                                            editor.delete_all(
-                                                prev_syntax.clone().into()
-                                                    ..=next_syntax.prev_sibling_or_token().unwrap(),
-                                            );
-                                        } else {
-                                            editor
-                                                .replace(prev_syntax.clone(), next_syntax.clone());
-                                            editor
-                                                .replace(next_syntax.clone(), prev_syntax.clone());
-                                        }
-                                    }
-                                    // T(*, .., *, prev, next, *)
-                                    else if prev_reverse_index < rest_reverse_index {
-                                        let mut fields = struct_pat.fields().skip(
-                                            rest_index + rest_reverse_index - prev_reverse_index,
-                                        );
-
-                                        let prev_field = fields.next().unwrap();
-                                        let next_field = fields.next().unwrap();
-
-                                        let prev_syntax = prev_field.syntax();
-                                        let next_syntax = next_field.syntax();
-
-                                        let contains_non_whitespace_trivia = skip_whitespace_token(
-                                            next_syntax
-                                                .first_token()
-                                                .unwrap()
-                                                .prev_token()
-                                                .unwrap(),
-                                            Direction::Prev,
-                                        )
-                                        .unwrap()
-                                        .kind()
-                                        .is_trivia();
-
-                                        // Remove redundant underscore.
-                                        if let ast::Pat::WildcardPat(_) = next_field
-                                            && prev_index - 1 == rest_index
-                                            && !contains_non_whitespace_trivia
-                                        {
-                                            editor.delete_all(
-                                                prev_syntax.next_sibling_or_token().unwrap()
-                                                    ..=next_syntax.clone().into(),
-                                            );
-                                        } else {
-                                            editor
-                                                .replace(prev_syntax.clone(), next_syntax.clone());
-                                            editor
-                                                .replace(next_syntax.clone(), prev_syntax.clone());
-                                        }
-                                    }
-                                    // T(*, prev, .., next, *)
-                                    else if prev_index < rest_index
-                                        && next_reverse_index < rest_reverse_index
+                                    // Remove redundant underscore.
+                                    if let ast::Pat::WildcardPat(_) = prev
+                                        && next_index + 1 == rest_index
+                                        && !pat_contains_non_whitespace_trivia(&next)
                                     {
-                                        let mut fields = struct_pat.fields().skip(prev_index);
-
-                                        let prev = fields.next().unwrap();
-                                        let next = fields.nth(1).unwrap();
-
-                                        let prev = prev.syntax();
-                                        let next = next.syntax();
-
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-                                    // (*, prev, .., *)
-                                    else if prev_index < rest_index {
-                                        let mut fields = struct_pat.fields().skip(prev_index);
-
-                                        let prev = fields.next().unwrap();
-
-                                        editor.insert_all(
-                                            Position::before(prev.syntax()),
-                                            next_as_underscore(),
-                                        );
-                                    }
-                                    // (*, .., next, *)
-                                    else if next_reverse_index < rest_reverse_index {
-                                        let mut fields = struct_pat.fields().skip(
-                                            rest_index + rest_reverse_index - next_reverse_index,
-                                        );
-
-                                        let next = fields.next().unwrap();
-
-                                        editor.insert_all(
-                                            Position::after(next.syntax()),
-                                            prev_as_underscore(),
+                                        editor.delete_all(
+                                            prev.syntax().clone().into()
+                                                ..=next.syntax().prev_sibling_or_token().unwrap(),
                                         );
                                     } else {
-                                        // Nothing to do.
+                                        swap_nodes(&editor, prev, next);
                                     }
-
-                                    break;
                                 }
+                                // T(*, .., *, prev, next, *)
+                                else if prev_reverse_index < rest_reverse_index {
+                                    let mut fields = struct_pat
+                                        .fields()
+                                        .skip(rest_index + rest_reverse_index - prev_reverse_index);
 
-                                current = parent;
+                                    let prev = fields.next().unwrap();
+                                    let next = fields.next().unwrap();
+
+                                    // Remove redundant underscore.
+                                    if let ast::Pat::WildcardPat(_) = next
+                                        && prev_index - 1 == rest_index
+                                        && !pat_contains_non_whitespace_trivia(&next)
+                                    {
+                                        editor.delete_all(
+                                            prev.syntax().next_sibling_or_token().unwrap()
+                                                ..=next.syntax().clone().into(),
+                                        );
+                                    } else {
+                                        swap_nodes(&editor, prev, next);
+                                    }
+                                }
+                                // T(*, prev, .., next, *)
+                                else if prev_index < rest_index
+                                    && next_reverse_index < rest_reverse_index
+                                {
+                                    let mut fields = struct_pat.fields().skip(prev_index);
+
+                                    let prev = fields.next().unwrap();
+                                    let next = fields.nth(1).unwrap();
+
+                                    swap_nodes(&editor, prev, next);
+                                }
+                                // (*, prev, .., *)
+                                else if prev_index < rest_index {
+                                    let mut fields = struct_pat.fields().skip(prev_index);
+
+                                    let prev = fields.next().unwrap();
+
+                                    // Insert underscore.
+                                    editor.insert_all(
+                                        Position::before(prev.syntax()),
+                                        next_as_underscore(),
+                                    );
+                                }
+                                // (*, .., next, *)
+                                else if next_reverse_index < rest_reverse_index {
+                                    let mut fields = struct_pat
+                                        .fields()
+                                        .skip(rest_index + rest_reverse_index - next_reverse_index);
+
+                                    let next = fields.next().unwrap();
+
+                                    // Insert underscore.
+                                    editor.insert_all(
+                                        Position::after(next.syntax()),
+                                        prev_as_underscore(),
+                                    );
+                                } else {
+                                    // Nothing to do.
+                                }
+                            } else if get_path_expr_from_file_reference(&reference).is_some() {
+                                // When tuple sctruct pattern is missing parentheses.
+                            } else {
+                                unreachable!();
                             }
                         }
 
@@ -508,87 +452,57 @@ fn flip_comma_inner(
                         let editor =
                             builder.make_editor(first_reference.name.syntax().as_node().unwrap());
 
+                        // FIXME: Split this into multiple handlers depending on what kind of definition it is.
                         for reference in references {
-                            let mut current = reference.name.syntax().as_node().unwrap().clone();
+                            if let Some(it) = get_assoc_type_arg_from_file_reference(&reference) {
+                                let Some(it) = it.generic_arg_list() else {
+                                    continue;
+                                };
 
-                            while let Some(parent) = current.parent() {
-                                if let Some(it) = ast::Fn::cast(current.clone())
-                                    .and_then(|it| it.generic_param_list())
-                                {
-                                    let mut params = it.generic_params().skip(prev_index);
+                                let mut args = it.generic_args().skip(prev_index);
 
-                                    let prev = params.next();
-                                    let next = params.next();
+                                let prev = args.next();
+                                let next = args.next();
 
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(it) = get_fn_from_file_reference(&reference) {
+                                let Some(it) = it.generic_param_list() else {
+                                    continue;
+                                };
 
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
+                                let mut params = it.generic_params().skip(prev_index);
 
-                                    break;
-                                }
+                                let prev = params.next();
+                                let next = params.next();
 
-                                if let Some(it) = ast::AssocTypeArg::cast(current.clone())
-                                    .and_then(|it| it.generic_arg_list())
-                                {
-                                    let mut args = it.generic_args().skip(prev_index);
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(it) = get_type_alias_from_file_reference(&reference)
+                            {
+                                let Some(it) = it.generic_param_list() else {
+                                    continue;
+                                };
 
-                                    let prev = args.next();
-                                    let next = args.next();
+                                let mut params = it.generic_params().skip(prev_index);
 
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
+                                let prev = params.next();
+                                let next = params.next();
 
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
+                                try_swap_nodes(&editor, prev, next);
+                            } else if let Some(it) =
+                                get_path_segment_from_file_reference(&reference)
+                            {
+                                let Some(it) = it.generic_arg_list() else {
+                                    continue;
+                                };
 
-                                    break;
-                                }
+                                let mut args = it.generic_args().skip(prev_index);
 
-                                if let Some(it) = ast::PathSegment::cast(current.clone())
-                                    .and_then(|it| it.generic_arg_list())
-                                {
-                                    let mut args = it.generic_args().skip(prev_index);
+                                let prev = args.next();
+                                let next = args.next();
 
-                                    let prev = args.next();
-                                    let next = args.next();
-
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
-
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-
-                                    break;
-                                }
-
-                                if let Some(it) = ast::TypeAlias::cast(current.clone())
-                                    .and_then(|it| it.generic_param_list())
-                                {
-                                    let mut params = it.generic_params().skip(prev_index);
-
-                                    let prev = params.next();
-                                    let next = params.next();
-
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
-
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-
-                                    break;
-                                }
-
-                                current = parent;
+                                try_swap_nodes(&editor, prev, next);
+                            } else {
+                                unreachable!();
                             }
                         }
 
@@ -644,6 +558,94 @@ fn flip_tree(tree: ast::TokenTree, comma: SyntaxToken, make: &SyntaxFactory) -> 
     ]
     .concat();
     make.token_tree(tree.left_delimiter_token().unwrap().kind(), result)
+}
+
+fn get_assoc_type_arg_from_file_reference(reference: &FileReference) -> Option<ast::AssocTypeArg> {
+    let FileReferenceNode::NameRef(name) = &reference.name else {
+        return Option::None;
+    };
+
+    ast::AssocTypeArg::cast(name.syntax().parent()?)
+}
+
+fn get_fn_from_file_reference(reference: &FileReference) -> Option<ast::Fn> {
+    let FileReferenceNode::Name(name) = &reference.name else {
+        return Option::None;
+    };
+
+    ast::Fn::cast(name.syntax().parent()?)
+}
+
+fn get_method_call_expr_from_file_reference(
+    reference: &FileReference,
+) -> Option<ast::MethodCallExpr> {
+    let FileReferenceNode::NameRef(name) = &reference.name else {
+        return Option::None;
+    };
+
+    ast::MethodCallExpr::cast(name.syntax().parent()?)
+}
+
+fn get_path_segment_from_file_reference(reference: &FileReference) -> Option<ast::PathSegment> {
+    let FileReferenceNode::NameRef(name) = &reference.name else {
+        return Option::None;
+    };
+
+    ast::PathSegment::cast(name.syntax().parent()?)
+}
+
+fn get_type_alias_from_file_reference(reference: &FileReference) -> Option<ast::TypeAlias> {
+    let FileReferenceNode::Name(name) = &reference.name else {
+        return Option::None;
+    };
+
+    ast::TypeAlias::cast(name.syntax().parent()?)
+}
+
+fn get_path_from_file_reference(reference: &FileReference) -> Option<ast::Path> {
+    get_path_segment_from_file_reference(reference).map(|it| it.parent_path())
+}
+
+fn get_path_expr_from_file_reference(reference: &FileReference) -> Option<ast::PathExpr> {
+    ast::PathExpr::cast(get_path_from_file_reference(reference)?.syntax().parent()?)
+}
+
+fn get_call_expr_from_file_reference(reference: &FileReference) -> Option<ast::CallExpr> {
+    ast::CallExpr::cast(get_path_expr_from_file_reference(reference)?.syntax().parent()?)
+}
+
+fn get_tuple_struct_pat_from_file_reference(
+    reference: &FileReference,
+) -> Option<ast::TupleStructPat> {
+    ast::TupleStructPat::cast(get_path_from_file_reference(reference)?.syntax().parent()?)
+}
+
+fn swap_elements<A, B>(editor: &SyntaxEditor, a: A, b: B)
+where
+    A: Clone + Element,
+    B: Clone + Element,
+{
+    editor.replace(a.clone(), b.clone());
+    editor.replace(b, a);
+}
+
+fn swap_nodes<A, B>(editor: &SyntaxEditor, a: A, b: B)
+where
+    A: AstNode,
+    B: AstNode,
+{
+    let a = a.syntax();
+    let b = b.syntax();
+
+    swap_elements(editor, a, b)
+}
+
+fn try_swap_nodes<A, B>(editor: &SyntaxEditor, a: Option<A>, b: Option<B>) -> Option<()>
+where
+    A: AstNode,
+    B: AstNode,
+{
+    a.zip(b).map(|(a, b)| swap_nodes(editor, a, b))
 }
 
 #[cfg(test)]
@@ -764,6 +766,96 @@ fn g() {
 
     C::f(&x, B, A);
     C::f(&y, B, A);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(a: A,$0 b: B) {}
+}
+
+fn g() {
+    let x = C;
+    let y = C;
+
+    x.f(B);
+    y.f(B);
+
+    C::f(A, B);
+    C::f(A, B);
+}
+"#,
+            r#"
+struct A;
+struct B;
+struct C;
+
+impl C {
+    fn f(b: B, a: A) {}
+}
+
+fn g() {
+    let x = C;
+    let y = C;
+
+    x.f(B);
+    y.f(B);
+
+    C::f(B, A);
+    C::f(B, A);
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+struct A;
+struct B;
+struct C;
+struct D;
+
+impl D {
+    fn f(a: A, b: B,$0 c: C) {}
+}
+
+fn g() {
+    let x = D;
+    let y = D;
+
+    x.f(B, C);
+    y.f(B, C);
+
+    D::f(A, B, C);
+    D::f(A, B, C);
+}
+"#,
+            r#"
+struct A;
+struct B;
+struct C;
+struct D;
+
+impl D {
+    fn f(a: A, c: C, b: B) {}
+}
+
+fn g() {
+    let x = D;
+    let y = D;
+
+    x.f(B, C);
+    y.f(B, C);
+
+    D::f(A, C, B);
+    D::f(A, C, B);
 }
 "#,
         );
