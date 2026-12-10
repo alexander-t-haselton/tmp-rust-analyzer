@@ -85,9 +85,17 @@ fn flip_comma_inner(
 
     // Disallow flipping usage of non-type level lists.
     if flip_usage
-        // FIXME: Support tuples.
         && !ast::ParamList::can_cast(parent.kind())
         && !ast::TupleFieldList::can_cast(parent.kind())
+        // FIXME: Support tuple types in more places patterns.
+        && !ast::TupleType::cast(parent.clone()).is_some_and(|it| {
+            let Some(parent) = it.syntax().parent() else { return false; };
+            let Some(param) = ast::Param::cast(parent.clone()) else {return false;};
+            let Some(ast::Pat::IdentPat(_)) = param.pat() else {
+                return false;
+            };
+            true
+        })
         && !ast::GenericParamList::cast(parent.clone()).is_some_and(|it| {
             let Some(parent) = it.syntax().parent() else { return false };
             ast::Enum::can_cast(parent.kind())
@@ -187,6 +195,64 @@ fn flip_comma_inner(
                         }
 
                         builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                    }
+                }
+
+                if let Some(tuple_type) = ast::TupleType::cast(parent.clone()) {
+                    let prev_type = ast::Type::cast(prev.as_node().unwrap().clone()).unwrap();
+                    let prev_index =
+                        tuple_type.fields().position(|tuple_type| tuple_type == prev_type).unwrap();
+                    let next_index = prev_index + 1;
+
+                    // FIXME: What can this be?
+                    // * Parameter?
+                    // * Field?
+                    // * Type alias?
+                    // * Constant?
+                    // * What else?
+                    let parameter =
+                        ast::Param::cast(tuple_type.syntax().parent().unwrap()).unwrap();
+
+                    // FIXME: Eventually allow something like this.
+                    // fn test(all @ (x, y): (i32, i32)) {
+                    //     all.0;
+                    //     all.1;
+                    //     x;
+                    //     y;
+                    // }
+                    if let Some(ast::Pat::IdentPat(ident)) = parameter.pat() {
+                        let make = editor.make();
+
+                        let prev_name = make.name_ref(&format!("{prev_index}"));
+                        let next_name = make.name_ref(&format!("{next_index}"));
+
+                        let definition = Definition::Local(ctx.sema.to_def(&ident).unwrap());
+
+                        for (file_id, references) in definition.usages(&ctx.sema).all() {
+                            let Some(first_reference) = references.first() else {
+                                continue;
+                            };
+
+                            let editor = builder
+                                .make_editor(first_reference.name.syntax().as_node().unwrap());
+
+                            for reference in references {
+                                if let Some(field_expr) =
+                                    get_field_expr_from_file_reference(&reference)
+                                {
+                                    let field_name = field_expr.name_ref().unwrap();
+                                    let field_index = field_name.as_tuple_field().unwrap();
+
+                                    if field_index == prev_index {
+                                        editor.replace(field_name.syntax(), next_name.syntax());
+                                    } else if field_index == next_index {
+                                        editor.replace(field_name.syntax(), prev_name.syntax())
+                                    }
+                                }
+                            }
+
+                            builder.add_file_edits(file_id.file_id(ctx.db()), editor);
+                        }
                     }
                 }
 
@@ -612,6 +678,10 @@ fn get_path_expr_from_file_reference(reference: &FileReference) -> Option<ast::P
 
 fn get_call_expr_from_file_reference(reference: &FileReference) -> Option<ast::CallExpr> {
     ast::CallExpr::cast(get_path_expr_from_file_reference(reference)?.syntax().parent()?)
+}
+
+fn get_field_expr_from_file_reference(reference: &FileReference) -> Option<ast::FieldExpr> {
+    ast::FieldExpr::cast(get_path_expr_from_file_reference(reference)?.syntax().parent()?)
 }
 
 fn get_tuple_struct_pat_from_file_reference(
@@ -1136,9 +1206,8 @@ fn main() {
     }
 
     #[test]
-    fn flip_comma_and_usage_not_applicable_for_tuple_type() {
-        // FIXME: Make it applicable.
-        check_assist_not_applicable(
+    fn flip_comma_and_usage_works_for_tuple_type() {
+        check_assist(
             flip_comma_and_usage,
             r#"
 fn foo<A, B>(x: (A,$0 B)) -> (B, A) {
@@ -1146,8 +1215,18 @@ fn foo<A, B>(x: (A,$0 B)) -> (B, A) {
 }
 
 fn bar() {
-    foo(1, 2);
-    foo(3, 4);
+    foo((1, 2));
+    foo((3, 4));
+}
+"#,
+            r#"
+fn foo<A, B>(x: (B, A)) -> (B, A) {
+    (x.0, x.1)
+}
+
+fn bar() {
+    foo((1, 2));
+    foo((3, 4));
 }
 "#,
         );
