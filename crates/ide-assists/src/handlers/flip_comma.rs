@@ -87,7 +87,7 @@ fn flip_comma_inner(
     if flip_usage
         && !ast::ParamList::can_cast(parent.kind())
         && !ast::TupleFieldList::can_cast(parent.kind())
-        // FIXME: Support tuple types in more places patterns.
+        // FIXME: Support tuple types in more places and patterns.
         && !ast::TupleType::cast(parent.clone()).is_some_and(|it| {
             let Some(parent) = it.syntax().parent() else { return false; };
             let Some(param) = ast::Param::cast(parent.clone()) else {return false;};
