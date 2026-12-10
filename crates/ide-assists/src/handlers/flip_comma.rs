@@ -512,7 +512,45 @@ fn flip_comma_inner(
                             let mut current = reference.name.syntax().as_node().unwrap().clone();
 
                             while let Some(parent) = current.parent() {
+                                if let Some(it) = ast::Fn::cast(current.clone())
+                                    .and_then(|it| it.generic_param_list())
+                                {
+                                    let mut params = it.generic_params().skip(prev_index);
+
+                                    let prev = params.next();
+                                    let next = params.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
                                 if let Some(it) = ast::AssocTypeArg::cast(current.clone())
+                                    .and_then(|it| it.generic_arg_list())
+                                {
+                                    let mut args = it.generic_args().skip(prev_index);
+
+                                    let prev = args.next();
+                                    let next = args.next();
+
+                                    let prev = prev.as_ref().map(|prev| prev.syntax());
+                                    let next = next.as_ref().map(|next| next.syntax());
+
+                                    if let Some((prev, next)) = prev.zip(next) {
+                                        editor.replace(prev.clone(), next.clone());
+                                        editor.replace(next.clone(), prev.clone());
+                                    }
+
+                                    break;
+                                }
+
+                                if let Some(it) = ast::PathSegment::cast(current.clone())
                                     .and_then(|it| it.generic_arg_list())
                                 {
                                     let mut args = it.generic_args().skip(prev_index);
@@ -538,25 +576,6 @@ fn flip_comma_inner(
 
                                     let prev = params.next();
                                     let next = params.next();
-
-                                    let prev = prev.as_ref().map(|prev| prev.syntax());
-                                    let next = next.as_ref().map(|next| next.syntax());
-
-                                    if let Some((prev, next)) = prev.zip(next) {
-                                        editor.replace(prev.clone(), next.clone());
-                                        editor.replace(next.clone(), prev.clone());
-                                    }
-
-                                    break;
-                                }
-
-                                if let Some(it) = ast::PathSegment::cast(current.clone())
-                                    .and_then(|it| it.generic_arg_list())
-                                {
-                                    let mut args = it.generic_args().skip(prev_index);
-
-                                    let prev = args.next();
-                                    let next = args.next();
 
                                     let prev = prev.as_ref().map(|prev| prev.syntax());
                                     let next = next.as_ref().map(|next| next.syntax());
@@ -1363,6 +1382,50 @@ impl Trait<A, B> for () {
 
     fn foo<Z, W>(x: A, y: B) -> Self::Out<W, Z> {
         todo!()
+    }
+}
+"#,
+        );
+
+        check_assist(
+            flip_comma_and_usage,
+            r#"
+trait Trait {
+    fn foo<T,$0 U>(t: T, u: U) -> (T, U);
+}
+
+struct A;
+struct B;
+
+impl Trait for A {
+    fn foo<T, U>(t: T, u: U) -> (T, U) {
+        (t, u)
+    }
+}
+
+impl Trait for B {
+    fn foo<T, U>(t: T, u: U) -> (T, U) {
+        (t, u)
+    }
+}
+"#,
+            r#"
+trait Trait {
+    fn foo<U, T>(t: T, u: U) -> (T, U);
+}
+
+struct A;
+struct B;
+
+impl Trait for A {
+    fn foo<U, T>(t: T, u: U) -> (T, U) {
+        (t, u)
+    }
+}
+
+impl Trait for B {
+    fn foo<U, T>(t: T, u: U) -> (T, U) {
+        (t, u)
     }
 }
 "#,
